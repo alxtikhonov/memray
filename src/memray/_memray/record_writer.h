@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <string>
 #include <type_traits>
@@ -69,6 +71,45 @@ createRecordWriter(
         const std::vector<std::string>& site_packages,
         const std::vector<std::string>& sys_path);
 
+// A 64-bit value occupies at most 10 bytes in the unsigned varint encoding
+// used by the capture format (seven payload bits per byte).
+constexpr size_t MAX_VARINT_BYTES = 10;
+
+inline size_t
+encodeVarint(char* out, uint64_t rest)
+{
+    char* const start = out;
+    do {
+        unsigned char next_7_bits = rest & 0x7f;
+        rest >>= 7;
+        if (rest) {
+            next_7_bits |= 0x80;
+        }
+        *out++ = static_cast<char>(next_7_bits);
+    } while (rest);
+    return static_cast<size_t>(out - start);
+}
+
+inline size_t
+encodeSignedVarint(char* out, int64_t val)
+{
+    // protobuf style "zig-zag" encoding
+    // https://developers.google.com/protocol-buffers/docs/encoding#signed-ints
+    // This encodes -64 through 63 in 1 byte, -8192 through 8191 in 2 bytes, etc
+    uint64_t zigzag_val = (static_cast<uint64_t>(val) << 1)
+                          ^ static_cast<uint64_t>(val >> std::numeric_limits<int64_t>::digits);
+    return encodeVarint(out, zigzag_val);
+}
+
+template<typename T>
+inline size_t
+encodeIntegralDelta(char* out, T* prev, T new_val)
+{
+    int64_t delta = new_val - *prev;
+    *prev = new_val;
+    return encodeSignedVarint(out, delta);
+}
+
 template<typename T>
 bool inline RecordWriter::writeSimpleType(const T& item)
 {
@@ -86,36 +127,21 @@ bool inline RecordWriter::writeString(const char* the_string)
 
 bool inline RecordWriter::writeVarint(uint64_t rest)
 {
-    unsigned char next_7_bits = rest & 0x7f;
-    rest >>= 7;
-    while (rest) {
-        next_7_bits |= 0x80;
-        if (!writeSimpleType(next_7_bits)) {
-            return false;
-        }
-        next_7_bits = rest & 0x7f;
-        rest >>= 7;
-    }
-
-    return writeSimpleType(next_7_bits);
+    char encoded[MAX_VARINT_BYTES];
+    return d_sink->writeAll(encoded, encodeVarint(encoded, rest));
 }
 
 bool inline RecordWriter::writeSignedVarint(int64_t val)
 {
-    // protobuf style "zig-zag" encoding
-    // https://developers.google.com/protocol-buffers/docs/encoding#signed-ints
-    // This encodes -64 through 63 in 1 byte, -8192 through 8191 in 2 bytes, etc
-    uint64_t zigzag_val = (static_cast<uint64_t>(val) << 1)
-                          ^ static_cast<uint64_t>(val >> std::numeric_limits<int64_t>::digits);
-    return writeVarint(zigzag_val);
+    char encoded[MAX_VARINT_BYTES];
+    return d_sink->writeAll(encoded, encodeSignedVarint(encoded, val));
 }
 
 template<typename T>
 bool inline RecordWriter::writeIntegralDelta(T* prev, T new_val)
 {
-    int64_t delta = new_val - *prev;
-    *prev = new_val;
-    return writeSignedVarint(delta);
+    char encoded[MAX_VARINT_BYTES];
+    return d_sink->writeAll(encoded, encodeIntegralDelta(encoded, prev, new_val));
 }
 
 }  // namespace memray::tracking_api

@@ -201,6 +201,108 @@ def test_write_basic_records(tmp_path):
     assert records == expected_records
 
 
+def test_allocation_record_encoding_boundaries(tmp_path):
+    """Round-trip allocation records that exercise cache, varint, and thread edges."""
+    output_file = tmp_path / "allocation_encoding.memray"
+    writer = RecordWriterTestHarness(str(output_file), native_traces=True)
+
+    max_size = (1 << 64) - 1
+    large_native_id = (1 << 63) - 1
+    high_address = 0xFFFFFFFFFFF8
+
+    # Cache miss with one-byte size and native-frame varints.
+    assert writer.write_allocation_record(1, 0x1000, 63, AllocatorType.MALLOC, 63)
+    # Cache hit: the pointer payload is omitted.
+    assert writer.write_allocation_record(1, 0x1000, 64, AllocatorType.MALLOC, 63)
+    # Simple deallocator: no native-frame id or size payload.
+    assert writer.write_allocation_record(1, 0x1000, 0, AllocatorType.FREE)
+    # Uncommon allocator plus multi-byte size and native-frame varints.
+    assert writer.write_allocation_record(
+        1, 0x7ABCDEF0, 1 << 20, AllocatorType.POSIX_MEMALIGN, 1 << 20
+    )
+    # Negative pointer and native-frame deltas after the large values above.
+    assert writer.write_allocation_record(1, 0x2000, 128, AllocatorType.MALLOC, 1)
+    # Varint width boundaries for size and native frame id.
+    assert writer.write_allocation_record(1, 0x2008, 127, AllocatorType.MALLOC, 127)
+    assert writer.write_allocation_record(1, 0x2010, 128, AllocatorType.CALLOC, 128)
+    assert writer.write_allocation_record(1, 0x2018, 16383, AllocatorType.MALLOC, 16383)
+    assert writer.write_allocation_record(1, 0x2020, 16384, AllocatorType.MALLOC, 16384)
+    # Widest encodings currently supported by the allocation-record format.
+    assert writer.write_allocation_record(
+        1, high_address, max_size, AllocatorType.MMAP, large_native_id
+    )
+    # Context switches stay outside the allocation payload.
+    assert writer.write_allocation_record(2, 0x3000, 256, AllocatorType.MALLOC, 2)
+    assert writer.write_allocation_record(1, 0x1000, 32, AllocatorType.MALLOC, 3)
+    assert writer.write_trailer()
+
+    _, records = parse_capture_file(output_file)
+    expected_parse_output = f"""
+        CONTEXT_SWITCH tid=1
+        ALLOCATION address=0x1000 size=63 allocator=malloc native_frame_id=63
+        ALLOCATION address=0x1000 size=64 allocator=malloc native_frame_id=63
+        ALLOCATION address=0x1000 size=0 allocator=free native_frame_id=0
+        ALLOCATION address=0x7abcdef0 size=1048576 allocator=posix_memalign native_frame_id=1048576
+        ALLOCATION address=0x2000 size=128 allocator=malloc native_frame_id=1
+        ALLOCATION address=0x2008 size=127 allocator=malloc native_frame_id=127
+        ALLOCATION address=0x2010 size=128 allocator=calloc native_frame_id=128
+        ALLOCATION address=0x2018 size=16383 allocator=malloc native_frame_id=16383
+        ALLOCATION address=0x2020 size=16384 allocator=malloc native_frame_id=16384
+        ALLOCATION address=0xfffffffffff8 size=-1 allocator=mmap native_frame_id={large_native_id}
+        CONTEXT_SWITCH tid=2
+        ALLOCATION address=0x3000 size=256 allocator=malloc native_frame_id=2
+        CONTEXT_SWITCH tid=1
+        ALLOCATION address=0x1000 size=32 allocator=malloc native_frame_id=3
+        TRAILER
+    """
+    expected_records = textwrap.dedent(expected_parse_output).strip().splitlines()
+    assert records == expected_records
+
+    with FileReader(output_file) as reader:
+        allocations = list(reader.get_allocation_records())
+
+    decoded = [
+        (record.tid, record.address, record.size, record.allocator)
+        for record in allocations
+    ]
+    assert decoded == [
+        (1, 0x1000, 63, AllocatorType.MALLOC),
+        (1, 0x1000, 64, AllocatorType.MALLOC),
+        (1, 0x1000, 0, AllocatorType.FREE),
+        (1, 0x7ABCDEF0, 1 << 20, AllocatorType.POSIX_MEMALIGN),
+        (1, 0x2000, 128, AllocatorType.MALLOC),
+        (1, 0x2008, 127, AllocatorType.MALLOC),
+        (1, 0x2010, 128, AllocatorType.CALLOC),
+        (1, 0x2018, 16383, AllocatorType.MALLOC),
+        (1, 0x2020, 16384, AllocatorType.MALLOC),
+        (1, high_address, max_size, AllocatorType.MMAP),
+        (2, 0x3000, 256, AllocatorType.MALLOC),
+        (1, 0x1000, 32, AllocatorType.MALLOC),
+    ]
+
+
+def test_allocation_records_without_native_traces(tmp_path):
+    output_file = tmp_path / "allocation_no_native.memray"
+    writer = RecordWriterTestHarness(str(output_file), native_traces=False)
+
+    assert writer.write_allocation_record(7, 0xABC0, 0, AllocatorType.MALLOC, 99)
+    assert writer.write_allocation_record(7, 0xABC0, 2**35, AllocatorType.VALLOC, 100)
+    assert writer.write_allocation_record(8, 0xDEF0, 4096, AllocatorType.MALLOC, 101)
+    assert writer.write_trailer()
+
+    _, records = parse_capture_file(output_file)
+    expected_parse_output = """
+        CONTEXT_SWITCH tid=7
+        ALLOCATION address=0xabc0 size=0 allocator=malloc native_frame_id=0
+        ALLOCATION address=0xabc0 size=34359738368 allocator=valloc native_frame_id=0
+        CONTEXT_SWITCH tid=8
+        ALLOCATION address=0xdef0 size=4096 allocator=malloc native_frame_id=0
+        TRAILER
+    """
+    expected_records = textwrap.dedent(expected_parse_output).strip().splitlines()
+    assert records == expected_records
+
+
 def test_snapshot_allocations_preserve_capture_order(tmp_path):
     output_file = tmp_path / "ordered.memray"
     writer = RecordWriterTestHarness(str(output_file))
